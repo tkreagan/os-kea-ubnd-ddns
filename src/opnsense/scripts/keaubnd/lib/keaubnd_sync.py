@@ -630,14 +630,26 @@ def _normalize_raw_lease(lease: Dict, is_v4: bool,
     if state != LEASE_STATE_DEFAULT:
         return None
 
-    # Only IA_NA leases (type=0) carry host addresses that belong in DNS.
-    # IA_TA (type=1) are temporary addresses not intended for stable DNS entries.
-    # IA_PD (type=2) are delegated prefixes — the "address" is a network prefix,
-    # not a host, and registering it would produce a semantically wrong record.
-    try:
-        lease_type = int(lease.get("type", 0))
-    except (TypeError, ValueError):
-        lease_type = 0
+    # Keep only IA_NA leases; IA_TA (temporary) and IA_PD (delegated prefix)
+    # are not host addresses and must not become DNS records. Kea reports "type"
+    # as a string ("IA_NA"/"IA_TA"/"IA_PD"); also accept the numeric form. Any
+    # unrecognised value is treated as non-IA_NA and skipped.
+    raw_type = lease.get("type", 0)
+    _TYPE_MAP = {"IA_NA": 0, "IA_TA": 1, "IA_PD": 2}
+    if isinstance(raw_type, str):
+        key = raw_type.strip().upper()
+        if key in _TYPE_MAP:
+            lease_type = _TYPE_MAP[key]
+        else:
+            try:
+                lease_type = int(key)
+            except (TypeError, ValueError):
+                lease_type = -1
+    else:
+        try:
+            lease_type = int(raw_type)
+        except (TypeError, ValueError):
+            lease_type = -1
     if lease_type != 0:
         return None
 

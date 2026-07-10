@@ -333,6 +333,18 @@ def _mock_lease_response(leases):
     return {"result": 0, "arguments": {"leases": leases}}
 
 
+def _mock_lease_config_v6():
+    return {
+        "result": 0,
+        "arguments": {
+            "Dhcp6": {
+                "ddns-qualifying-suffix": "lan",
+                "subnet6": [{"id": 1, "subnet": "2001:db8:1::/64"}],
+            }
+        }
+    }
+
+
 @mock.patch("lib.keaubnd_sync.query_kea_api")
 @mock.patch("lib.keaubnd_sync.get_system_domain", return_value="lan")
 def test_query_kea_leases_active(mock_dom, mock_api):
@@ -406,6 +418,63 @@ def test_query_kea_leases_infinite_expiry(mock_dom, mock_api):
     leases = query_kea_leases("dhcp4")
     assert len(leases) == 1
     assert leases[0]["expires"] > int(time.time())
+
+
+@mock.patch("lib.keaubnd_sync.query_kea_api")
+@mock.patch("lib.keaubnd_sync.get_system_domain", return_value="lan")
+def test_query_kea_leases_v6_skips_ia_pd(mock_dom, mock_api):
+    """A delegated prefix (IA_PD) must never become a host AAAA/PTR.
+
+    Kea's lease6-get-all reports "type" as a STRING ("IA_NA"/"IA_PD"), so the
+    IA_PD lease must be filtered while the IA_NA address lease for the same
+    host is kept. Regression for the string-vs-int type comparison bug: a host
+    that requests both an address and a prefix must yield exactly one AAAA.
+    """
+    future = int(time.time()) + 3600
+    mock_api.side_effect = [
+        _mock_lease_config_v6(),
+        _mock_lease_response([
+            {
+                "hostname": "host1.lan",
+                "ip-address": "2001:db8:1::abcd",
+                "type": "IA_NA",
+                "state": 0,
+                "expire": future,
+                "subnet-id": 1,
+            },
+            {
+                "hostname": "host1.lan",
+                "ip-address": "2001:db8:1:e::",
+                "type": "IA_PD",
+                "prefix-len": 64,
+                "state": 0,
+                "expire": future,
+                "subnet-id": 1,
+            },
+        ]),
+    ]
+    leases = query_kea_leases("dhcp6")
+    assert len(leases) == 1
+    assert leases[0]["ipv6"] == "2001:db8:1::abcd"
+
+
+@mock.patch("lib.keaubnd_sync.query_kea_api")
+@mock.patch("lib.keaubnd_sync.get_system_domain", return_value="lan")
+def test_query_kea_leases_v6_skips_ia_ta(mock_dom, mock_api):
+    """Temporary addresses (IA_TA, string type) are not stable DNS entries."""
+    future = int(time.time()) + 3600
+    mock_api.side_effect = [
+        _mock_lease_config_v6(),
+        _mock_lease_response([{
+            "hostname": "temp.lan",
+            "ip-address": "2001:db8:1::1234",
+            "type": "IA_TA",
+            "state": 0,
+            "expire": future,
+            "subnet-id": 1,
+        }]),
+    ]
+    assert query_kea_leases("dhcp6") == []
 
 
 # ── _arpa_to_ip ───────────────────────────────────────────────────────────────
