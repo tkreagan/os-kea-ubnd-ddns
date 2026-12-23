@@ -110,7 +110,7 @@ except ImportError:
 # machine, and the pid-watch level read. The plugin installs all halves together.
 sys.path.insert(0, "/usr/local/opnsense/scripts/keaubnd")
 from lib.keaubnd_sync import (  # noqa: E402
-    _arpa_to_ip, is_in_host_entries, normalize_hostname, reverse_ptr,
+    _arpa_to_ip, is_in_host_entries, normalize_hostname, override_family, reverse_ptr,
     setup_logging,
     read_host_entries, unbound_mutation_lock, MUTATION_LOCK_PATH,
     _evict_record, OTHER_FAMILY,
@@ -327,6 +327,29 @@ def _filter_local_data(stdout: str, name: str, record_type: str) -> list:
 
 
 # ── Live update processing (lock already held by the caller) ──────────────────
+def _is_shared_ptr(name: str, snapshot: str, cache: HostEntriesCache) -> bool:
+    """Protect the reservation's synthesized PTR from standalone D2 updates.
+
+    D2 can send a reverse delete after the forward delete was skipped for
+    a protected owner. Require the existing PTR and matching forward data
+    from the same snapshot. Do not retain a stale or unrelated reverse.
+    """
+    ip = _arpa_to_ip(name)
+    if not ip:
+        return False
+    rtype = "AAAA" if ":" in ip else "A"
+    for line in snapshot.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[3] != "PTR" or parts[0].rstrip(".").lower() != name:
+            continue
+        target = parts[4].rstrip(".").lower()
+        if override_family(cache.entries.get(target, [])) != OTHER_FAMILY[rtype]:
+            continue
+        if any(addr == ip for addr, _ in _filter_local_data(snapshot, target, rtype)):
+            return True
+    return False
+
+
 def process_update(msg: dns.message.Message, unbound_conf: str, dry_run: bool,
                    logger: logging.Logger, cache: HostEntriesCache,
                    synthesize_ptr: bool = True,
@@ -390,6 +413,11 @@ def process_update(msg: dns.message.Message, unbound_conf: str, dry_run: bool,
 
         if cache.is_static(name):
             logger.info("Skipping %s %s — static (host_entries)", rdtype, name)
+            skipped += 1
+            continue
+
+        if synthesize_ptr and rdtype in ("PTR", "ANY") and _is_shared_ptr(name, snapshot, cache):
+            logger.info("Skipping %s %s — shared reservation PTR", rdtype, name)
             skipped += 1
             continue
 

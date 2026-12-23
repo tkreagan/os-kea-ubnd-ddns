@@ -1159,3 +1159,30 @@ class TestFindingJ:
                                 side_effect=RuntimeError("keaubnd.json not found")):
                     daemon.main()
         assert exc_info.value.code == 1
+
+
+@pytest.mark.parametrize("ip,manual,forward", [
+    ("192.0.2.1", "AAAA 2001:db8::1", "A"),
+    ("2001:db8::1", "A 192.0.2.1", "AAAA"),
+])
+@pytest.mark.parametrize("mode", ["release", "replace", "stale", "no_synthesis"])
+@mock.patch("subprocess.run")
+@mock.patch.object(daemon, "unbound_control", return_value=True)
+def test_shared_reservation_ptr(mock_uc, mock_run, tmp_path, ip, manual, forward, mode):
+    host = "printer.example.org"
+    ptr = daemon.reverse_ptr(ip)
+    he = tmp_path / "host_entries.conf"
+    he.write_text(f'local-data: "{host} IN {manual}"\n')
+    rows = [(ptr, 3600, "PTR", host + ".")]
+    if mode != "stale":
+        rows.append((host, 3600, forward, ip))
+    mock_run.return_value = _snapshot(*rows)
+    msg = (_make_update_msg(ptr, "PTR", "other.example.org.") if mode == "replace"
+           else _make_delete_msg(ptr, "PTR"))
+    rc = daemon.process_update(msg, "/var/unbound/unbound.conf", False, _log,
+                               _make_cache(he), synthesize_ptr=mode != "no_synthesis")
+    assert rc == dns.rcode.NOERROR
+    if mode in ("release", "replace"):
+        mock_uc.assert_not_called()
+    else:
+        assert mock_uc.call_args.args[0] == ["local_data_remove", ptr]

@@ -60,7 +60,9 @@ replacement. Enable stale record cleanup to retire deleted reservations.
 
 Dynamic leases still skip protected forward names. Mixed record types and
 unrecognised entries keep the whole name protected. Manual PTRs take
-precedence independently of forward records.
+precedence independently of forward records. With PTR synthesis enabled,
+a lease release also leaves a shared reservation's reverse record intact
+while the matching forward address exists.
 
 ### Default settings and how to tune them
 
