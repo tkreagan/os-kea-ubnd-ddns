@@ -50,8 +50,17 @@ log and the listener log. It reacts to three types of event: lease releases
 targeted resync for the affected names), and DNS removes without a follow-up add
 (closes the LEASE_REUSE gap — see [Advanced Topics](ADVANCED-TOPICS.md)).
 
-OPNsense Unbound Host Overrides and "Register DHCP Static Mappings" entries are
-never touched by any of these paths.
+OPNsense Unbound Host Overrides and "Register DHCP Static Mappings" entries
+take precedence. A configured Kea reservation may supply the missing address
+family when an owner has only A or only AAAA overrides. For example, a
+printer with a manual AAAA can also have an IPv4 reservation and PTR.
+Changing or removing the reservation preserves the manual records. Unbound
+removes whole names, so a sibling record can briefly disappear during a
+replacement. Enable stale record cleanup to retire deleted reservations.
+
+Dynamic leases still skip protected forward names. Mixed record types and
+unrecognised entries keep the whole name protected. Manual PTRs take
+precedence independently of forward records.
 
 ### Default settings and how to tune them
 

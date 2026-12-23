@@ -772,8 +772,8 @@ def read_host_entries(path: Optional[str] = None) -> Dict[str, List[str]]:
 
                 if line.startswith("local-data:"):
                     # Format: local-data: "name TTL IN TYPE rdata"
-                    rest = line[len("local-data:"):].strip().lstrip('"')
-                    name = rest.split()[0].rstrip(".") if rest else ""
+                    rest = line[len("local-data:"):].strip().lstrip("\"'")
+                    name = rest.split()[0].rstrip(".").lower() if rest else ""
                     if name:
                         entries.setdefault(name, []).append(line)
 
@@ -935,7 +935,7 @@ def unbound_list_local_data() -> Dict[str, List[str]]:
             if len(parts) < 5:
                 continue
 
-            name = parts[0].rstrip(".")
+            name = parts[0].rstrip(".").lower()
             rdtype = parts[3]
 
             if rdtype in ("A", "AAAA", "PTR"):
@@ -961,10 +961,39 @@ def is_in_host_entries(name: str, host_entries: Dict[str, List[str]]) -> bool:
          checks the IP key — this makes both is_in_host_entries(ip, ...) and
          is_in_host_entries(arpa_name, ...) equivalent for PTR entries.
     """
+    name = name.rstrip(".").lower()
     if name in host_entries:
         return True
     ip = _arpa_to_ip(name)
     return bool(ip) and ip in host_entries
+
+
+def override_family(lines: list[str]) -> str | None:
+    """Return the family of an address-only override, or None if not shareable.
+
+    A reservation can supply the missing family only if *every* entry is
+    an address of the opposite family. Mixed, unknown and malformed records
+    retain the whole-name guard.
+    """
+    family = None
+    for line in lines:
+        match = re.fullmatch(
+            r"""local-data:\s*(["'])\S+\s+(?:\d+\s+)?IN\s+(A|AAAA)\s+(\S+)\1""",
+            line, re.IGNORECASE,
+        )
+        if not match:
+            return None
+        rtype = match[2].upper()
+        if family and family != rtype:
+            return None
+        try:
+            address = ipaddress.ip_address(match[3])
+        except ValueError:
+            return None
+        if (address.version == 4) != (rtype == "A"):
+            return None
+        family = rtype
+    return family
 
 
 def _forward_ips(unbound_data: Dict[str, List[str]]) -> Dict[str, Set[str]]:
@@ -1098,7 +1127,7 @@ def find_stale_records(unbound_data: Dict[str, List[str]],
     (stale_pairs, orphaned_ptrs):
 
       stale_pairs   -- (name, ip) tuples where that specific IP is not backed by
-                       Kea for that name, and the name is not OPNsense-managed.
+                       Kea for that name or protected by OPNsense in that family.
                        Per-IP rather than per-name: a dual-stack host with a
                        valid A but stale AAAA produces one stale pair for the
                        AAAA only — the surviving family is left untouched.
@@ -1134,11 +1163,17 @@ def find_stale_records(unbound_data: Dict[str, List[str]],
     # Stale forwards: per (name, ip) — each IP judged independently against Kea.
     stale_pairs: Set[Tuple[str, str]] = set()
     for name, ips in forward_ips.items():
-        if is_in_host_entries(name, host_entries):
-            continue
-        if name.rstrip(".").lower() in _protected:
+        key = name.rstrip(".").lower()
+        if key in _protected:
             continue  # live magic FQDN — intentionally written; not stale
+        family = None
+        if is_in_host_entries(key, host_entries):
+            family = override_family(host_entries.get(key, []))
+            if family is None:
+                continue
         for ip in ips:
+            if family and family == ("AAAA" if ":" in ip else "A"):
+                continue
             if (name, ip) not in kea_pairs:
                 stale_pairs.add((name, ip))
 

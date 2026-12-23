@@ -75,6 +75,7 @@ from lib.keaubnd_sync import (
     duid_extract_mac,
     is_laa,
     normalize_hostname,
+    override_family,
     protected_magic_from_state,
     purge_released_ip,
     query_kea_leases,
@@ -401,7 +402,7 @@ def _collect_writes(
                 if synthesize_ptr:
                     for old_ip in existing - new_ips:
                         ptr = reverse_ptr(old_ip)
-                        if ptr:
+                        if ptr and not is_in_host_entries(ptr, host_entries):
                             to_remove.append(ptr)
             for hostname, ip, ttl in entries:
                 _emit_add(hostname, ip, ttl)
@@ -541,17 +542,33 @@ def sync_static(
                 records.append((hostname, ip, rtype, None))
                 raw_entries.append(res)
 
+        # Only administrator-configured reservations may share an override.
+        # Leave the daemon and lease pass's whole-name guard intact.
+        shared = set()
+        for hostname, _, _, _ in records:
+            family = override_family(host_entries.get(hostname, []))
+            if family and family != rtype:
+                shared.add(hostname)
+        guards = {k: v for k, v in host_entries.items() if k not in shared}
+
         magic_fqdns: Dict[str, str] = {}
         if magic_names and records:
-            magic_fqdns = _magic_prepass(records, raw_entries, host_entries, laa_tag, logger)
+            magic_fqdns = _magic_prepass(records, raw_entries, guards, laa_tag, logger)
             _accumulate_magic_state(magic_fqdns, raw_entries, records,
                                     "static", magic_state_entries)
 
         to_add, to_remove, won, n_added, n_skipped = _collect_writes(
-            records, rtype, host_entries, policy, synthesize_ptr,
+            records, rtype, guards, policy, synthesize_ptr,
             unbound_fwd, set(), logger, allow_multi_ip=True,
             magic_fqdns=magic_fqdns, write_magic_ptrs=False,
         )
+        # local_data_remove on an address change clears the entire owner.
+        # Replay every manual sibling with its original TTL in the same batch.
+        for name in shared.intersection(to_remove):
+            for line in unbound_snapshot.get(name, []):
+                parts = line.split()
+                if len(parts) >= 5 and parts[3] in ("A", "AAAA") and parts[3] != rtype:
+                    all_to_add.append(line)
         all_to_add.extend(to_add)
         all_to_remove.extend(to_remove)
         claims[rtype] |= won
