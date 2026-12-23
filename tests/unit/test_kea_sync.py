@@ -349,3 +349,98 @@ def test_collect_writes_no_magic_ptr_without_flag():
     assert not any("laptop-mAABBCC.lan" in r and "in-addr.arpa" in r
                    for r in to_add), \
         "No magic PTR must appear when write_magic_ptrs=False"
+
+
+@pytest.mark.parametrize("rtype,addr,manual,other", [
+    ("A", "192.0.2.10", "AAAA", "2001:db8::10"),
+    ("AAAA", "2001:db8::10", "A", "192.0.2.10"),
+])
+@pytest.mark.parametrize("policy", ["first_wins", "last_wins", "none", "allow"])
+def test_reservation_can_share_override_with_other_family(rtype, addr, manual, other, policy):
+    name = "printer.example.org"
+    entries = {name: [f'local-data: "{name} IN {manual} {other}"']}
+    res = {"hostname": name, "ip" if rtype == "A" else "ipv6": addr}
+    services = [[res], []] if rtype == "A" else [[], [res]]
+    args = dict(_minimal_sync_static_kwargs(), host_entries=entries, policy=policy)
+    with mock.patch.object(kea_sync, "query_kea_reservations", side_effect=services), \
+            mock.patch.object(kea_sync, "_execute_writes", return_value=0) as write:
+        _, added, skipped, errors, _ = kea_sync.sync_static(**args)
+    assert (added, skipped, errors) == (1, 0, 0)
+    removes, adds = write.call_args.args[:2]
+    assert name not in removes
+    assert f"{name} IN {rtype} {addr}" in adds
+    assert f"{kea_sync.reverse_ptr(addr)} IN PTR {name}." in adds
+
+    # An ordinary lease cannot claim a missing family on a protected owner.
+    assert _collect([(name, addr, rtype, 60)], rtype=rtype, policy=policy,
+                    host_entries=entries)[:2] == ([], [])
+
+
+def test_move_and_delete_keep_manual_aaaa_and_ptr(tmp_path):
+    name, old, new = "printer.example.org", "192.0.2.1", "192.0.2.2"
+    ip6 = "2001:db8::1"
+    ptr6 = kea_sync.reverse_ptr(ip6)
+    path = tmp_path / "host_entries.conf"
+    path.write_text(f'local-data: "Printer.example.org. 7200 IN AAAA {ip6}"\n'
+                    f'local-data-ptr: "{ip6} {name}"\n')
+    entries = kea_sync.read_host_entries(str(path))
+    rr6 = f"{name}. 7200 IN AAAA {ip6}"
+    current = {name: [f"{name}. 3600 IN A {old}", rr6],
+               ptr6: [f"{ptr6}. 7200 IN PTR {name}."]}
+    args = dict(_minimal_sync_static_kwargs(), host_entries=entries,
+                unbound_snapshot=current)
+    res = {"hostname": name, "ip": new}
+    with mock.patch.object(kea_sync, "query_kea_reservations", side_effect=[[res], []]), \
+            mock.patch.object(kea_sync, "_execute_writes", return_value=0) as write:
+        kea_sync.sync_static(**args)
+    removes, adds = write.call_args.args[:2]
+    assert name in removes and kea_sync.reverse_ptr(old) in removes
+    assert ptr6 not in removes
+    assert rr6 in adds and f"{name} IN A {new}" in adds
+
+    # After deleting the reservation the cleaner must remove only its A + PTR.
+    ptr4 = kea_sync.reverse_ptr(new)
+    current[name] = [rr6, f"{name}. 3600 IN A {new}"]
+    current[ptr4] = [f"{ptr4}. 3600 IN PTR {name}."]
+    stale, orphaned = kea_sync.find_stale_records(current, set(), entries)
+    assert stale == {(name, new)}
+    assert orphaned == {ptr4}
+
+
+@pytest.mark.parametrize("line", [
+    'local-data: "printer.example.org IN A 192.0.2.10"',
+    'local-data: "printer.example.org IN CNAME other.example.org."',
+    "local-data: 'printer.example.org IN TXT \"asset\"'",
+    'local-data: "printer.example.org IN AAAA not-an-address"',
+    'local-data: "printer.example.org IN AAAA 192.0.2.10"',
+    'local-data: "printer.example.org"',
+])
+def test_unknown_or_same_family_preserves_entire_owner(line):
+    name = "printer.example.org"
+    entries = {name: [f'local-data: "{name} IN AAAA 2001:db8::1"', line]}
+    args = dict(_minimal_sync_static_kwargs(), host_entries=entries)
+    res = {"hostname": name, "ip": "192.0.2.20"}
+    with mock.patch.object(kea_sync, "query_kea_reservations", side_effect=[[res], []]), \
+            mock.patch.object(kea_sync, "_execute_writes", return_value=0) as write:
+        kea_sync.sync_static(**args)
+    assert write.call_args.args[:2] == ([], [])
+    current = {name: [f"{name}. 60 IN A 192.0.2.10"]}
+    assert kea_sync.find_stale_records(current, set(), entries) == (set(), set())
+
+
+def test_shared_move_preserves_multiple_overrides_and_manual_reverse():
+    name, old, new = "printer.example.org", "192.0.2.1", "192.0.2.2"
+    lines = [f"{name}. 90 IN AAAA 2001:db8::1", f"{name}. 90 IN AAAA 2001:db8::2"]
+    entries = {name: [f'local-data: "{rr}"' for rr in lines],
+               old: [f'local-data-ptr: "{old} other.example.org"'],
+               new: [f'local-data-ptr: "{new} other.example.org"']}
+    current = {name: [*lines, f"{name}. 3600 IN A {old}"]}
+    args = dict(_minimal_sync_static_kwargs(), host_entries=entries,
+                unbound_snapshot=current)
+    with mock.patch.object(kea_sync, "query_kea_reservations",
+                           side_effect=[[{"hostname": name, "ip": new}], []]), \
+            mock.patch.object(kea_sync, "_execute_writes", return_value=0) as write:
+        kea_sync.sync_static(**args)
+    removes, adds = write.call_args.args[:2]
+    assert removes == [name]
+    assert sorted(adds) == sorted([*lines, f"{name} IN A {new}"])
